@@ -836,14 +836,12 @@ pub fn tabular_extract(
         "cells_changed" => {
             let left = pair.left.as_ref()?;
             let right = pair.right.as_ref()?;
-            let common_cols = tabular_columns_in_common(left, right);
+            let common_cols = tabular_common_column_indices(left, right);
             let min_rows = left.rows.len().min(right.rows.len());
 
             let mut out = String::from("row,column,old_value,new_value\n");
             for i in 0..min_rows {
-                for col in &common_cols {
-                    let li = left.column_index(col)?;
-                    let ri = right.column_index(col)?;
+                for &(col, li, ri) in &common_cols {
                     let lv = left.rows[i].get(li).unwrap_or(&NULL_VALUE);
                     let rv = right.rows[i].get(ri).unwrap_or(&NULL_VALUE);
                     if lv != rv {
@@ -952,12 +950,12 @@ pub fn tabular_extract_keyed(
     };
     let left_idx = key_indexes(left)?;
     let right_idx = key_indexes(right)?;
-    let key_of = |row: &[Value], idx: &[usize]| -> Vec<String> {
+    fn key_of<'a>(row: &'a [Value], idx: &[usize]) -> Vec<std::borrow::Cow<'a, str>> {
         idx.iter()
-            .map(|&i| row.get(i).unwrap_or(&NULL_VALUE).as_text().into_owned())
+            .map(|&i| row.get(i).unwrap_or(&NULL_VALUE).as_text())
             .collect()
-    };
-    let mut left_rows: std::collections::BTreeMap<Vec<String>, Vec<&Vec<Value>>> =
+    }
+    let mut left_rows: BTreeMap<Vec<std::borrow::Cow<'_, str>>, Vec<&Vec<Value>>> =
         Default::default();
     for row in &left.rows {
         left_rows
@@ -965,7 +963,7 @@ pub fn tabular_extract_keyed(
             .or_default()
             .push(row);
     }
-    let mut right_rows: std::collections::BTreeMap<Vec<String>, Vec<&Vec<Value>>> =
+    let mut right_rows: BTreeMap<Vec<std::borrow::Cow<'_, str>>, Vec<&Vec<Value>>> =
         Default::default();
     for row in &right.rows {
         right_rows
@@ -974,14 +972,23 @@ pub fn tabular_extract_keyed(
             .push(row);
     }
 
-    let unmatched = |table: &TabularData,
-                     idx: &[usize],
-                     other: &std::collections::BTreeMap<Vec<String>, Vec<&Vec<Value>>>,
-                     none: &str| {
+    fn unmatched(
+        table: &TabularData,
+        idx: &[usize],
+        other: &BTreeMap<Vec<std::borrow::Cow<'_, str>>, Vec<&Vec<Value>>>,
+        none: &str,
+    ) -> ExtractResult {
+        let mut key_buf = Vec::with_capacity(idx.len());
         let rows: Vec<Vec<Value>> = table
             .rows
             .iter()
-            .filter(|row| !other.contains_key(&key_of(row, idx)))
+            .filter(|row| {
+                key_buf.clear();
+                for &i in idx {
+                    key_buf.push(row.get(i).unwrap_or(&NULL_VALUE).as_text());
+                }
+                !other.contains_key(&key_buf)
+            })
             .cloned()
             .collect();
         if rows.is_empty() {
@@ -989,7 +996,7 @@ pub fn tabular_extract_keyed(
         } else {
             ExtractResult::Text(TabularData::new(table.headers.clone(), rows).to_csv())
         }
-    };
+    }
 
     match aspect {
         "rows_added" => Some(unmatched(right, &right_idx, &left_rows, "No rows added.\n")),
@@ -1000,7 +1007,7 @@ pub fn tabular_extract_keyed(
             "No rows removed.\n",
         )),
         _ => {
-            let common_cols = tabular_columns_in_common(left, right);
+            let common_cols = tabular_common_column_indices(left, right);
             let mut out_rows = Vec::new();
             for (key, lrows) in &left_rows {
                 let (Some(rrows), [lrow]) = (right_rows.get(key), lrows.as_slice()) else {
@@ -1009,13 +1016,15 @@ pub fn tabular_extract_keyed(
                 let [rrow] = rrows.as_slice() else {
                     continue;
                 };
-                for col in &common_cols {
-                    let lv = lrow.get(left.column_index(col)?).unwrap_or(&NULL_VALUE);
-                    let rv = rrow.get(right.column_index(col)?).unwrap_or(&NULL_VALUE);
+                let mut key_joined: Option<String> = None;
+                for &(col, li, ri) in &common_cols {
+                    let lv = lrow.get(li).unwrap_or(&NULL_VALUE);
+                    let rv = rrow.get(ri).unwrap_or(&NULL_VALUE);
                     if lv != rv {
+                        let key_str = key_joined.get_or_insert_with(|| key.join("|")).clone();
                         out_rows.push(vec![
-                            Value::String(key.join("|")),
-                            Value::String(col.clone()),
+                            Value::String(key_str),
+                            Value::String(col.to_string()),
                             lv.clone(),
                             rv.clone(),
                         ]);
@@ -1032,14 +1041,26 @@ pub fn tabular_extract_keyed(
     }
 }
 
-fn tabular_columns_in_common(left: &TabularData, right: &TabularData) -> Vec<String> {
-    let left_set: std::collections::BTreeSet<&str> =
-        left.headers.iter().map(|s| s.as_str()).collect();
+fn tabular_common_column_indices<'a>(
+    left: &'a TabularData,
+    right: &'a TabularData,
+) -> Vec<(&'a str, usize, usize)> {
+    let mut left_indices = std::collections::HashMap::with_capacity(left.headers.len());
+    for (idx, header) in left.headers.iter().enumerate() {
+        left_indices.entry(header.as_str()).or_insert(idx);
+    }
+    let mut seen_right = std::collections::HashMap::with_capacity(right.headers.len());
+    for (idx, header) in right.headers.iter().enumerate() {
+        seen_right.entry(header.as_str()).or_insert(idx);
+    }
     right
         .headers
         .iter()
-        .filter(|h| left_set.contains(h.as_str()))
-        .cloned()
+        .filter_map(|header| {
+            let li = *left_indices.get(header.as_str())?;
+            let ri = *seen_right.get(header.as_str())?;
+            Some((header.as_str(), li, ri))
+        })
         .collect()
 }
 
@@ -1311,5 +1332,51 @@ mod tests {
         .apply_to(&mut identity);
         assert_eq!(identity.columns, vec!["email"]);
         assert!(identity.by_position.is_empty());
+    }
+
+    #[test]
+    fn tabular_extract_and_keyed_extract_handle_reordered_columns() {
+        let left = TabularData::from_string_rows(
+            vec!["org".into(), "id".into(), "score".into(), "note".into()],
+            vec![
+                vec!["a".into(), "1".into(), "10".into(), "old".into()],
+                vec!["a".into(), "2".into(), "20".into(), "drop".into()],
+            ],
+        );
+        let right = TabularData::from_string_rows(
+            vec!["note".into(), "id".into(), "score".into(), "org".into()],
+            vec![
+                vec!["added".into(), "3".into(), "30".into(), "a".into()],
+                vec!["new".into(), "1".into(), "15".into(), "a".into()],
+            ],
+        );
+        let pair = TabularDataPair {
+            left: Some(left),
+            right: Some(right),
+        };
+        let keys = vec!["org".to_string(), "id".to_string()];
+
+        let Some(ExtractResult::Text(changed)) =
+            tabular_extract_keyed(&pair, &keys, "cells_changed")
+        else {
+            panic!("expected keyed cells_changed text");
+        };
+        assert_eq!(
+            changed,
+            "key,column,old_value,new_value\na|1,note,old,new\na|1,score,10,15\n"
+        );
+
+        let Some(ExtractResult::Text(added)) = tabular_extract_keyed(&pair, &keys, "rows_added")
+        else {
+            panic!("expected keyed rows_added text");
+        };
+        assert_eq!(added, "note,id,score,org\nadded,3,30,a\n");
+
+        let Some(ExtractResult::Text(removed)) =
+            tabular_extract_keyed(&pair, &keys, "rows_removed")
+        else {
+            panic!("expected keyed rows_removed text");
+        };
+        assert_eq!(removed, "org,id,score,note\na,2,20,drop\n");
     }
 }
