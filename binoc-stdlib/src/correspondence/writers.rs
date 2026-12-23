@@ -1,5 +1,8 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io;
 
 use binoc_sdk::{
@@ -163,6 +166,7 @@ impl EditListWriter for TabularWriter {
         // diff. See the tiered-artifact-metadata + per-artifact-writer ADRs.
         let metadata_edits = tabular_metadata_edits(&left, &right);
 
+        let mut cached_candidates: Option<Vec<AutoKeyCandidate>> = None;
         if !ctx.row_keys.is_empty() {
             if let Some((left_keyed, right_keyed)) =
                 keyed_tables(ctx.row_keys.as_ref(), &left, &right)
@@ -202,60 +206,60 @@ impl EditListWriter for TabularWriter {
                     edits.push(edit);
                 }
             }
-        } else {
-            if let Some(auto_key) = infer_auto_key(&left, &right) {
+        } else if left.rows.len() <= AUTO_KEY_MAX_ROWS && right.rows.len() <= AUTO_KEY_MAX_ROWS {
+            let discovery = discover_auto_key(&left, &right);
+            if let Some((auto_key, left_keyed, right_keyed)) = discovery.selected {
                 let keys = vec![auto_key.column.clone()];
-                if let Some((left_keyed, right_keyed)) = keyed_tables(&keys, &left, &right) {
-                    let stats = keyed_churn_stats(&keys, &left_keyed, &right_keyed);
-                    if stats.exceeds_guardrail() {
-                        push_high_churn_guardrail(
-                            &mut edits,
-                            &mut diagnostics,
-                            location,
-                            "auto_key",
-                            stats,
-                            candidate_key_columns(&left, &right),
-                        );
-                        append_table_metadata_edits(&mut edits, metadata_edits);
-                        return Ok(Some(WriteOutput { edits, diagnostics }));
-                    }
-                    diagnostics.push(Diagnostic::suggestion(
-                        "binoc.tabular_auto_key",
-                        format!(
-                            "inferred row identity column '{}' from unique values with {:.0}% overlap",
-                            auto_key.column,
-                            auto_key.jaccard * 100.0
-                        ),
-                    ));
-                    edits.push(
-                        Edit::new(
-                            "tabular.auto_detected_key",
-                            json!({
-                                "columns": [auto_key.column.clone()],
-                                "overlap": auto_key.jaccard,
-                                "left_rows": left.rows.len(),
-                                "right_rows": right.rows.len(),
-                            }),
-                        )
-                        .with_item_type("tabular")
-                        .with_tag("binoc.row-identity-inferred")
-                        .hidden(),
+                let stats = keyed_churn_stats(&keys, &left_keyed, &right_keyed);
+                if stats.exceeds_guardrail() {
+                    push_high_churn_guardrail(
+                        &mut edits,
+                        &mut diagnostics,
+                        location,
+                        "auto_key",
+                        stats,
+                        rank_candidate_key_columns(discovery.candidates),
                     );
-                    let mut row_edits = Vec::new();
-                    write_keyed_row_edits(&mut row_edits, &keys, &left_keyed, &right_keyed);
-                    if row_edits.is_empty() {
-                        edits.push(row_reorder_edit(
-                            "auto_key",
-                            Some(keys.as_slice()),
-                            right.rows.len(),
-                        ));
-                    } else {
-                        edits.extend(row_edits);
-                    }
+                    append_table_metadata_edits(&mut edits, metadata_edits);
+                    return Ok(Some(WriteOutput { edits, diagnostics }));
+                }
+                diagnostics.push(Diagnostic::suggestion(
+                    "binoc.tabular_auto_key",
+                    format!(
+                        "inferred row identity column '{}' from unique values with {:.0}% overlap",
+                        auto_key.column,
+                        auto_key.jaccard * 100.0
+                    ),
+                ));
+                edits.push(
+                    Edit::new(
+                        "tabular.auto_detected_key",
+                        json!({
+                            "columns": [auto_key.column.clone()],
+                            "overlap": auto_key.jaccard,
+                            "left_rows": left.rows.len(),
+                            "right_rows": right.rows.len(),
+                        }),
+                    )
+                    .with_item_type("tabular")
+                    .with_tag("binoc.row-identity-inferred")
+                    .hidden(),
+                );
+                let mut row_edits = Vec::new();
+                write_keyed_row_edits(&mut row_edits, &keys, &left_keyed, &right_keyed);
+                if row_edits.is_empty() {
+                    edits.push(row_reorder_edit(
+                        "auto_key",
+                        Some(keys.as_slice()),
+                        right.rows.len(),
+                    ));
+                } else {
+                    edits.extend(row_edits);
                 }
                 append_table_metadata_edits(&mut edits, metadata_edits);
                 return Ok(Some(WriteOutput { edits, diagnostics }));
             }
+            cached_candidates = Some(discovery.candidates);
         }
 
         if ctx.row_keys.is_empty() {
@@ -267,18 +271,23 @@ impl EditListWriter for TabularWriter {
             .then(|| row_alignment_basis(&left, &right, &common));
             let positional = positional_row_edits(&left, &right, &common);
             let stats = positional.stats;
-            let candidate_keys = candidate_key_columns(&left, &right);
-            let has_high_overlap_candidate = candidate_keys
-                .iter()
-                .any(|candidate| candidate.jaccard >= AUTO_KEY_MIN_JACCARD);
-            let sorted_content_has_acceptable_churn =
-                sorted_row_content_stats(&left, &right, &common)
-                    .is_some_and(|stats| !stats.exceeds_guardrail());
-            if left.rows.len() == right.rows.len()
-                && stats.exceeds_guardrail()
-                && !has_high_overlap_candidate
-                && !sorted_content_has_acceptable_churn
-            {
+            let guardrail_candidates =
+                if left.rows.len() == right.rows.len() && stats.exceeds_guardrail() {
+                    let candidate_keys = match cached_candidates {
+                        Some(candidates) => rank_candidate_key_columns(candidates),
+                        None => candidate_key_columns(&left, &right),
+                    };
+                    let has_high_overlap_candidate = candidate_keys
+                        .iter()
+                        .any(|candidate| candidate.jaccard >= AUTO_KEY_MIN_JACCARD);
+                    let trigger_guardrail = !has_high_overlap_candidate
+                        && !sorted_row_content_stats(&left, &right, &common)
+                            .is_some_and(|stats| !stats.exceeds_guardrail());
+                    trigger_guardrail.then_some(candidate_keys)
+                } else {
+                    None
+                };
+            if let Some(candidate_keys) = guardrail_candidates {
                 push_high_churn_guardrail(
                     &mut edits,
                     &mut diagnostics,
@@ -399,7 +408,70 @@ fn streaming_item_is_tabular(item: &binoc_sdk::ItemRef) -> bool {
     ) || matches!(item.extension().as_deref(), Some(".csv" | ".tsv"))
 }
 
-type KeyDigest = [u8; 16];
+const STREAMING_CSV_BUFFER_CAPACITY: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyDigest([u8; 16]);
+
+impl Hash for KeyDigest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let low = u64::from_ne_bytes(self.0[..8].try_into().expect("16-byte digest"));
+        state.write_u64(low);
+    }
+}
+
+/// Fast salted passthrough hasher for 128-bit BLAKE3 [`KeyDigest`] keys.
+/// Keys already have cryptographic avalanche across all bits, so mixing with a
+/// per-map random salt preserves HashDoS resistance without re-running SipHash.
+#[derive(Clone, Copy)]
+struct DigestBuildHasher {
+    salt: u64,
+}
+
+impl DigestBuildHasher {
+    fn new() -> Self {
+        Self {
+            salt: RandomState::new().hash_one(0u64),
+        }
+    }
+}
+
+struct DigestHasher {
+    value: u64,
+    salt: u64,
+}
+
+impl Hasher for DigestHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut acc = self.salt;
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            acc ^= u64::from_ne_bytes(buf);
+        }
+        self.value = acc;
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.value = value ^ self.salt;
+    }
+
+    fn finish(&self) -> u64 {
+        self.value
+    }
+}
+
+impl BuildHasher for DigestBuildHasher {
+    type Hasher = DigestHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        DigestHasher {
+            value: self.salt,
+            salt: self.salt,
+        }
+    }
+}
+
 type RowDigest = [u8; 16];
 
 #[derive(Debug, Clone)]
@@ -434,21 +506,24 @@ fn stream_keyed_tabular_diff(
     let mut right_reader = streaming_csv_reader(right_item, data)?;
     let right_headers = read_headers(&mut right_reader)?;
     let right_key_columns = resolve_stream_key_columns(&right_headers, keys)?;
-    let mut right_index = HashMap::<KeyDigest, StreamedRightRow>::new();
+    let mut right_index = HashMap::<KeyDigest, StreamedRightRow, DigestBuildHasher>::with_hasher(
+        DigestBuildHasher::new(),
+    );
     let mut right_rows = 0u64;
     let mut right_null_keys = 0u64;
     let mut right_duplicate_keys = 0u64;
     let mut record = csv::ByteRecord::new();
+    let mut digest_scratch = Vec::with_capacity(256);
     while right_reader
         .read_byte_record(&mut record)
         .map_err(|err| BinocError::Csv(err.to_string()))?
     {
-        let Some(key) = record_key_digest(&record, &right_key_columns) else {
+        let Some(key) = record_key_digest(&record, &right_key_columns, &mut digest_scratch) else {
             right_null_keys += 1;
             right_rows += 1;
             continue;
         };
-        let row_hash = record_digest(&record);
+        let row_hash = record_digest(&record, &mut digest_scratch);
         if right_index
             .insert(
                 key,
@@ -471,32 +546,39 @@ fn stream_keyed_tabular_diff(
     let mut left_rows = 0u64;
     let mut left_null_keys = 0u64;
     let mut left_duplicate_keys = 0u64;
-    let mut left_seen = HashSet::<KeyDigest>::new();
+    // Matched keys track first-seen via `right_row.seen`; only keys absent
+    // from `right_index` need a side set to detect left-only duplicates.
+    let mut left_unmatched_seen =
+        HashSet::<KeyDigest, DigestBuildHasher>::with_hasher(DigestBuildHasher::new());
     let mut removed_rows = 0u64;
     let mut modified_rows = 0u64;
     let mut removed_examples = Vec::new();
     let mut modified_examples = Vec::new();
-    let mut modified_example_keys = HashSet::new();
+    let mut modified_example_keys =
+        HashSet::<KeyDigest, DigestBuildHasher>::with_hasher(DigestBuildHasher::new());
     let mut record = csv::ByteRecord::new();
     while left_reader
         .read_byte_record(&mut record)
         .map_err(|err| BinocError::Csv(err.to_string()))?
     {
-        let Some(key) = record_key_digest(&record, &left_key_columns) else {
+        let Some(key) = record_key_digest(&record, &left_key_columns, &mut digest_scratch) else {
             left_null_keys += 1;
             left_rows += 1;
             continue;
         };
-        if !left_seen.insert(key) {
-            left_duplicate_keys += 1;
-        }
         match right_index.get_mut(&key) {
             Some(right_row) => {
-                right_row.seen = true;
-                if right_row.row_hash != record_digest(&record) {
+                if right_row.seen {
+                    left_duplicate_keys += 1;
+                } else {
+                    right_row.seen = true;
+                }
+                if right_row.row_hash != record_digest(&record, &mut digest_scratch) {
                     modified_rows += 1;
                     if modified_examples.len() < MAX_CAPTURED_VALUES {
-                        modified_example_keys.insert(key);
+                        if right_duplicate_keys > 0 {
+                            modified_example_keys.insert(key);
+                        }
                         modified_examples.push(StreamedModifiedExample {
                             left_index: left_rows,
                             right_index: right_row.index,
@@ -508,6 +590,9 @@ fn stream_keyed_tabular_diff(
                 }
             }
             None => {
+                if !left_unmatched_seen.insert(key) {
+                    left_duplicate_keys += 1;
+                }
                 removed_rows += 1;
                 if removed_examples.len() < MAX_CAPTURED_VALUES {
                     removed_examples.push(StreamedExample {
@@ -521,44 +606,112 @@ fn stream_keyed_tabular_diff(
         left_rows += 1;
     }
 
-    let added_rows = right_index.values().filter(|row| !row.seen).count() as u64;
+    let mut added_rows = 0u64;
+    let mut smallest_added_indices = BinaryHeap::<u64>::with_capacity(MAX_CAPTURED_VALUES + 1);
+    for row in right_index.values() {
+        if !row.seen {
+            added_rows += 1;
+            if right_duplicate_keys == 0 {
+                if smallest_added_indices.len() < MAX_CAPTURED_VALUES {
+                    smallest_added_indices.push(row.index);
+                } else if smallest_added_indices
+                    .peek()
+                    .is_some_and(|&max_index| row.index < max_index)
+                {
+                    smallest_added_indices.pop();
+                    smallest_added_indices.push(row.index);
+                }
+            }
+        }
+    }
+
     let mut added_examples = Vec::new();
-    if added_rows > 0 || !modified_example_keys.is_empty() {
+    if added_rows > 0 || !modified_examples.is_empty() {
         let mut right_reader = streaming_csv_reader(right_item, data)?;
         let _ = read_headers(&mut right_reader)?;
         let mut index = 0u64;
         let mut record = csv::ByteRecord::new();
-        while right_reader
-            .read_byte_record(&mut record)
-            .map_err(|err| BinocError::Csv(err.to_string()))?
-        {
-            if let Some(key) = record_key_digest(&record, &right_key_columns) {
-                if added_examples.len() < MAX_CAPTURED_VALUES
-                    && right_index.get(&key).is_some_and(|row| !row.seen)
+
+        if right_duplicate_keys == 0 {
+            let added_targets = smallest_added_indices.into_sorted_vec();
+            let mut modified_targets: Vec<u64> = modified_examples
+                .iter()
+                .map(|example| example.right_index)
+                .collect();
+            modified_targets.sort_unstable();
+            modified_targets.dedup();
+            let max_target = added_targets
+                .last()
+                .copied()
+                .into_iter()
+                .chain(modified_targets.last().copied())
+                .max();
+
+            if let Some(max_target) = max_target {
+                let mut added_cursor = 0usize;
+                let mut modified_cursor = 0usize;
+                while right_reader
+                    .read_byte_record(&mut record)
+                    .map_err(|err| BinocError::Csv(err.to_string()))?
                 {
-                    added_examples.push(StreamedExample {
-                        index,
-                        key: key_preview(keys, &record, &right_key_columns),
-                        values: Some(capture_byte_record(&record)),
-                    });
+                    if added_targets.get(added_cursor) == Some(&index) {
+                        added_examples.push(StreamedExample {
+                            index,
+                            key: key_preview(keys, &record, &right_key_columns),
+                            values: Some(capture_byte_record(&record)),
+                        });
+                        added_cursor += 1;
+                    }
+                    if modified_targets.get(modified_cursor) == Some(&index) {
+                        for example in &mut modified_examples {
+                            if example.after.is_none() && example.right_index == index {
+                                example.after = Some(capture_byte_record(&record));
+                                break;
+                            }
+                        }
+                        modified_cursor += 1;
+                    }
+                    if index >= max_target {
+                        break;
+                    }
+                    index += 1;
                 }
-                if modified_example_keys.contains(&key) {
-                    for example in &mut modified_examples {
-                        if example.after.is_none() && example.right_index == index {
-                            example.after = Some(capture_byte_record(&record));
-                            break;
+            }
+        } else {
+            while right_reader
+                .read_byte_record(&mut record)
+                .map_err(|err| BinocError::Csv(err.to_string()))?
+            {
+                if let Some(key) =
+                    record_key_digest(&record, &right_key_columns, &mut digest_scratch)
+                {
+                    if added_examples.len() < MAX_CAPTURED_VALUES
+                        && right_index.get(&key).is_some_and(|row| !row.seen)
+                    {
+                        added_examples.push(StreamedExample {
+                            index,
+                            key: key_preview(keys, &record, &right_key_columns),
+                            values: Some(capture_byte_record(&record)),
+                        });
+                    }
+                    if modified_example_keys.contains(&key) {
+                        for example in &mut modified_examples {
+                            if example.after.is_none() && example.right_index == index {
+                                example.after = Some(capture_byte_record(&record));
+                                break;
+                            }
                         }
                     }
                 }
+                if added_examples.len() >= MAX_CAPTURED_VALUES
+                    && modified_examples
+                        .iter()
+                        .all(|example| example.after.is_some())
+                {
+                    break;
+                }
+                index += 1;
             }
-            if added_examples.len() >= MAX_CAPTURED_VALUES
-                && modified_examples
-                    .iter()
-                    .all(|example| example.after.is_some())
-            {
-                break;
-            }
-            index += 1;
         }
     }
 
@@ -641,6 +794,7 @@ fn streaming_csv_reader(
     data: &dyn DataAccess,
 ) -> BinocResult<csv::Reader<Box<dyn std::io::Read + Send>>> {
     Ok(csv::ReaderBuilder::new()
+        .buffer_capacity(STREAMING_CSV_BUFFER_CAPACITY)
         .delimiter(delimiter_for_streaming_item(item))
         .has_headers(false)
         .flexible(true)
@@ -681,29 +835,39 @@ fn resolve_stream_key_columns(headers: &[String], keys: &[String]) -> BinocResul
         .collect()
 }
 
-fn record_key_digest(record: &csv::ByteRecord, key_columns: &[usize]) -> Option<KeyDigest> {
-    let mut hasher = blake3::Hasher::new();
+fn push_varint(buf: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        buf.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    buf.push(value as u8);
+}
+
+fn record_key_digest(
+    record: &csv::ByteRecord,
+    key_columns: &[usize],
+    scratch: &mut Vec<u8>,
+) -> Option<KeyDigest> {
+    scratch.clear();
     for &index in key_columns {
         let field = record.get(index).unwrap_or_default();
         if field.is_empty() {
             return None;
         }
-        hash_field(&mut hasher, field);
+        push_varint(scratch, field.len());
+        scratch.extend_from_slice(field);
     }
-    Some(first_16(hasher.finalize()))
+    Some(KeyDigest(first_16(blake3::hash(scratch))))
 }
 
-fn record_digest(record: &csv::ByteRecord) -> RowDigest {
-    let mut hasher = blake3::Hasher::new();
+fn record_digest(record: &csv::ByteRecord, scratch: &mut Vec<u8>) -> RowDigest {
+    scratch.clear();
+    push_varint(scratch, record.len());
     for field in record {
-        hash_field(&mut hasher, field);
+        push_varint(scratch, field.len());
     }
-    first_16(hasher.finalize())
-}
-
-fn hash_field(hasher: &mut blake3::Hasher, field: &[u8]) {
-    hasher.update(&(field.len() as u64).to_le_bytes());
-    hasher.update(field);
+    scratch.extend_from_slice(record.as_slice());
+    first_16(blake3::hash(scratch))
 }
 
 fn first_16(hash: blake3::Hash) -> [u8; 16] {
@@ -993,29 +1157,55 @@ struct AutoKeyCandidate {
     total_value_bytes: usize,
 }
 
-fn infer_auto_key(left: &TabularData, right: &TabularData) -> Option<AutoKeyCandidate> {
-    if left.rows.len() > AUTO_KEY_MAX_ROWS || right.rows.len() > AUTO_KEY_MAX_ROWS {
-        return None;
-    }
-    unique_column_candidates(left, right)
-        .into_iter()
-        .filter(|candidate| candidate.jaccard >= AUTO_KEY_MIN_JACCARD)
-        .filter(|candidate| {
-            let keys = [candidate.column.clone()];
-            keyed_tables(&keys, left, right).is_some_and(|(left_keyed, right_keyed)| {
-                auto_key_would_change_alignment(&left_keyed.index, &right_keyed.index)
-            })
-        })
-        .min_by(|a, b| {
-            b.jaccard
-                .total_cmp(&a.jaccard)
-                .then_with(|| a.total_value_bytes.cmp(&b.total_value_bytes))
-                .then_with(|| a.column.cmp(&b.column))
-        })
+struct AutoKeyDiscovery<'a> {
+    selected: Option<(AutoKeyCandidate, KeyedTable<'a>, KeyedTable<'a>)>,
+    candidates: Vec<AutoKeyCandidate>,
 }
 
-fn candidate_key_columns(left: &TabularData, right: &TabularData) -> Vec<AutoKeyCandidate> {
-    let mut candidates = unique_column_candidates(left, right);
+fn compare_auto_key_candidates(a: &AutoKeyCandidate, b: &AutoKeyCandidate) -> Ordering {
+    b.jaccard
+        .total_cmp(&a.jaccard)
+        .then_with(|| a.total_value_bytes.cmp(&b.total_value_bytes))
+        .then_with(|| a.column.cmp(&b.column))
+}
+
+fn discover_auto_key<'a>(left: &'a TabularData, right: &'a TabularData) -> AutoKeyDiscovery<'a> {
+    let left_headers = first_header_indices(left);
+    let right_headers = first_header_indices(right);
+    let mut candidates = Vec::new();
+    let mut selected: Option<(AutoKeyCandidate, KeyedTable<'a>, KeyedTable<'a>)> = None;
+
+    for header in &left.headers {
+        let Some(&right_index) = right_headers.get(header.as_str()) else {
+            continue;
+        };
+        let Some(&left_index) = left_headers.get(header.as_str()) else {
+            continue;
+        };
+        let Some((candidate, alignment_changed, left_keyed, right_keyed)) =
+            unique_column_candidate_with_tables(header, left_index, right_index, left, right)
+        else {
+            continue;
+        };
+        if candidate.jaccard >= AUTO_KEY_MIN_JACCARD && alignment_changed {
+            let is_better = selected
+                .as_ref()
+                .is_none_or(|(best, _, _)| compare_auto_key_candidates(&candidate, best).is_lt());
+            if is_better {
+                selected = Some((candidate.clone(), left_keyed, right_keyed));
+            }
+        }
+        candidates.push(candidate);
+    }
+
+    candidates.sort_by(compare_auto_key_candidates);
+    AutoKeyDiscovery {
+        selected,
+        candidates,
+    }
+}
+
+fn rank_candidate_key_columns(mut candidates: Vec<AutoKeyCandidate>) -> Vec<AutoKeyCandidate> {
     candidates.sort_by(|a, b| {
         b.jaccard
             .total_cmp(&a.jaccard)
@@ -1027,21 +1217,20 @@ fn candidate_key_columns(left: &TabularData, right: &TabularData) -> Vec<AutoKey
     candidates
 }
 
-fn unique_column_candidates(left: &TabularData, right: &TabularData) -> Vec<AutoKeyCandidate> {
-    let right_headers = header_indices(right);
-    let mut candidates = left
+fn candidate_key_columns(left: &TabularData, right: &TabularData) -> Vec<AutoKeyCandidate> {
+    let left_headers = first_header_indices(left);
+    let right_headers = first_header_indices(right);
+    let candidates = left
         .headers
         .iter()
-        .filter(|header| right_headers.contains_key(header.as_str()))
-        .filter_map(|header| unique_column_candidate(header, left, right))
+        .filter_map(|header| {
+            let left_index = *left_headers.get(header.as_str())?;
+            let right_index = *right_headers.get(header.as_str())?;
+            unique_column_candidate_with_tables(header, left_index, right_index, left, right)
+                .map(|(candidate, _, _, _)| candidate)
+        })
         .collect::<Vec<_>>();
-    candidates.sort_by(|a, b| {
-        b.jaccard
-            .total_cmp(&a.jaccard)
-            .then_with(|| a.total_value_bytes.cmp(&b.total_value_bytes))
-            .then_with(|| a.column.cmp(&b.column))
-    });
-    candidates
+    rank_candidate_key_columns(candidates)
 }
 
 fn key_name_rank(column: &str) -> usize {
@@ -1053,55 +1242,59 @@ fn key_name_rank(column: &str) -> usize {
     }
 }
 
-fn unique_column_candidate(
+fn unique_column_candidate_with_tables<'a>(
     column: &str,
-    left: &TabularData,
-    right: &TabularData,
-) -> Option<AutoKeyCandidate> {
-    let keys = [column.to_string()];
-    let (left_keyed, right_keyed) = keyed_tables(&keys, left, right)?;
-    if !keyed_rows_complete(&left_keyed.index, &right_keyed.index) {
-        return None;
+    left_index: usize,
+    right_index: usize,
+    left: &'a TabularData,
+    right: &'a TabularData,
+) -> Option<(AutoKeyCandidate, bool, KeyedTable<'a>, KeyedTable<'a>)> {
+    let left_keyed_index = KeyedIndex::build_complete_single_column(left, left_index)?;
+    let right_keyed_index = KeyedIndex::build_complete_single_column(right, right_index)?;
+
+    let mut intersection = 0usize;
+    let mut alignment_changed = false;
+    for item in merge_keyed_indices(&left_keyed_index, &right_keyed_index) {
+        if let KeyedMergeItem::Both(left_row, right_row) = item {
+            intersection += 1;
+            if left_row.index != right_row.index {
+                alignment_changed = true;
+            }
+        }
     }
-    let left_values = column_signatures(left, left_keyed.columns.indices[0]);
-    let right_values = column_signatures(right, right_keyed.columns.indices[0]);
-    let intersection = left_values.intersection(&right_values).count();
-    let union = left_values.union(&right_values).count();
+    let union = left_keyed_index.len() + right_keyed_index.len() - intersection;
     if union == 0 {
         return None;
     }
-    Some(AutoKeyCandidate {
+
+    let candidate = AutoKeyCandidate {
         column: column.to_string(),
         jaccard: intersection as f64 / union as f64,
-        total_value_bytes: total_column_value_bytes(left, left_keyed.columns.indices[0])
-            + total_column_value_bytes(right, right_keyed.columns.indices[0]),
-    })
+        total_value_bytes: left_keyed_index.total_key_bytes() + right_keyed_index.total_key_bytes(),
+    };
+    let left_keyed = KeyedTable {
+        table: left,
+        columns: KeyColumns {
+            indices: vec![left_index],
+        },
+        index: left_keyed_index,
+    };
+    let right_keyed = KeyedTable {
+        table: right,
+        columns: KeyColumns {
+            indices: vec![right_index],
+        },
+        index: right_keyed_index,
+    };
+    Some((candidate, alignment_changed, left_keyed, right_keyed))
 }
 
-fn auto_key_would_change_alignment(left: &KeyedIndex<'_>, right: &KeyedIndex<'_>) -> bool {
-    left.rows.iter().any(|(signature, left_row)| {
-        right
-            .rows
-            .get(signature)
-            .is_some_and(|right_row| left_row.index != right_row.index)
-    })
-}
-
-fn column_signatures(table: &TabularData, index: usize) -> BTreeSet<Cow<'_, str>> {
-    table
-        .rows
-        .iter()
-        .filter_map(|row| row.get(index))
-        .map(Value::as_text)
-        .collect()
-}
-
-fn total_column_value_bytes(table: &TabularData, index: usize) -> usize {
-    table
-        .rows
-        .iter()
-        .map(|row| row.get(index).unwrap_or(&Value::Null).as_text().len())
-        .sum()
+fn first_header_indices(table: &TabularData) -> HashMap<&str, usize> {
+    let mut indices = HashMap::with_capacity(table.headers.len());
+    for (index, header) in table.headers.iter().enumerate() {
+        indices.entry(header.as_str()).or_insert(index);
+    }
+    indices
 }
 
 #[derive(Debug, Clone)]
@@ -1110,8 +1303,16 @@ struct KeyColumns {
 }
 
 fn resolve_key_columns(table: &TabularData, keys: &[String]) -> Option<KeyColumns> {
+    if keys.len() <= 2 {
+        return keys
+            .iter()
+            .map(|key| table.column_index(key))
+            .collect::<Option<Vec<_>>>()
+            .map(|indices| KeyColumns { indices });
+    }
+    let headers = first_header_indices(table);
     keys.iter()
-        .map(|key| table.column_index(key))
+        .map(|key| headers.get(key.as_str()).copied())
         .collect::<Option<Vec<_>>>()
         .map(|indices| KeyColumns { indices })
 }
@@ -1142,21 +1343,6 @@ fn keyed_tables<'a>(
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RowSignature<'a>(Box<[Cow<'a, str>]>);
 
-fn row_signature_for_key<'a>(
-    row: &'a [Value],
-    key_columns: &KeyColumns,
-) -> Option<RowSignature<'a>> {
-    let mut signature = Vec::with_capacity(key_columns.indices.len());
-    for &index in &key_columns.indices {
-        let value = row.get(index).unwrap_or(&Value::Null);
-        if value.is_blank() {
-            return None;
-        }
-        signature.push(value.as_text());
-    }
-    Some(RowSignature(signature.into_boxed_slice()))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct KeyedRow<'a> {
     index: usize,
@@ -1164,51 +1350,204 @@ struct KeyedRow<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum RowBucket<'a> {
-    Unique(KeyedRow<'a>),
-    Duplicate,
+struct KeyedEntry<'a> {
+    key_start: usize,
+    row: KeyedRow<'a>,
 }
+
+const UNIQUE_KEY_PREFIX_PROBE: usize = 256;
 
 #[derive(Debug)]
 struct KeyedIndex<'a> {
-    rows: BTreeMap<RowSignature<'a>, KeyedRow<'a>>,
+    /// Flat backing storage for all key cells (`key_width` cells per valid row),
+    /// eliminating per-row `Box` heap allocations.
+    key_cells: Vec<Cow<'a, str>>,
+    key_width: usize,
+    /// Strictly ascending unique valid rows ordered lexicographically by key slice.
+    entries: Vec<KeyedEntry<'a>>,
     quality: KeyQuality,
 }
 
 impl<'a> KeyedIndex<'a> {
     fn build(table: &'a TabularData, key_columns: &KeyColumns) -> Self {
+        let key_width = key_columns.indices.len();
         let mut quality = KeyQuality::default();
-        let mut buckets = BTreeMap::new();
+        let mut key_cells = Vec::with_capacity(table.rows.len().saturating_mul(key_width));
+        let mut entries = Vec::with_capacity(table.rows.len());
 
-        for (index, row) in table.rows.iter().enumerate() {
-            let Some(signature) = row_signature_for_key(row, key_columns) else {
-                quality.has_null = true;
-                continue;
-            };
-            match buckets.entry(signature) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(RowBucket::Unique(KeyedRow { index, row }));
+        'rows: for (index, row) in table.rows.iter().enumerate() {
+            let key_start = key_cells.len();
+            for &col_index in &key_columns.indices {
+                let value = row.get(col_index).unwrap_or(&Value::Null);
+                if value.is_blank() {
+                    key_cells.truncate(key_start);
+                    quality.has_null = true;
+                    continue 'rows;
                 }
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    quality.has_duplicate = true;
-                    entry.insert(RowBucket::Duplicate);
-                }
+                key_cells.push(value.as_text());
             }
+            entries.push(KeyedEntry {
+                key_start,
+                row: KeyedRow { index, row },
+            });
         }
 
-        let rows = buckets
-            .into_iter()
-            .filter_map(|(signature, bucket)| match bucket {
-                RowBucket::Unique(row) => Some((signature, row)),
-                RowBucket::Duplicate => None,
-            })
-            .collect();
+        Self::sort_and_drop_duplicates(key_cells, key_width, entries, quality)
+    }
 
-        Self { rows, quality }
+    /// Fast path for auto-key candidate discovery: aborts immediately on any
+    /// blank cell or duplicate value instead of building a full degraded index.
+    fn build_complete_single_column(table: &'a TabularData, col_index: usize) -> Option<Self> {
+        let probe_len = table.rows.len().min(UNIQUE_KEY_PREFIX_PROBE);
+        let mut seen = HashSet::with_capacity(probe_len);
+        for row in &table.rows[..probe_len] {
+            let value = row.get(col_index).unwrap_or(&Value::Null);
+            if value.is_blank() || !seen.insert(value.as_text()) {
+                return None;
+            }
+        }
+        drop(seen);
+
+        let mut key_cells = Vec::with_capacity(table.rows.len());
+        let mut entries = Vec::with_capacity(table.rows.len());
+        for (index, row) in table.rows.iter().enumerate() {
+            let value = row.get(col_index).unwrap_or(&Value::Null);
+            if value.is_blank() {
+                return None;
+            }
+            let key_start = key_cells.len();
+            key_cells.push(value.as_text());
+            entries.push(KeyedEntry {
+                key_start,
+                row: KeyedRow { index, row },
+            });
+        }
+
+        let index = Self::sort_and_drop_duplicates(key_cells, 1, entries, KeyQuality::default());
+        index.complete().then_some(index)
+    }
+
+    fn sort_and_drop_duplicates(
+        key_cells: Vec<Cow<'a, str>>,
+        key_width: usize,
+        mut entries: Vec<KeyedEntry<'a>>,
+        mut quality: KeyQuality,
+    ) -> Self {
+        entries.sort_unstable_by(|a, b| {
+            let a_key = &key_cells[a.key_start..a.key_start + key_width];
+            let b_key = &key_cells[b.key_start..b.key_start + key_width];
+            a_key.cmp(b_key)
+        });
+
+        let mut write = 0usize;
+        let mut i = 0usize;
+        while i < entries.len() {
+            let key_i = &key_cells[entries[i].key_start..entries[i].key_start + key_width];
+            let mut j = i + 1;
+            while j < entries.len()
+                && &key_cells[entries[j].key_start..entries[j].key_start + key_width] == key_i
+            {
+                j += 1;
+            }
+            if j - i == 1 {
+                entries[write] = entries[i];
+                write += 1;
+            } else {
+                quality.has_duplicate = true;
+            }
+            i = j;
+        }
+        entries.truncate(write);
+
+        Self {
+            key_cells,
+            key_width,
+            entries,
+            quality,
+        }
     }
 
     fn complete(&self) -> bool {
         !self.quality.has_null && !self.quality.has_duplicate
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn key_slice(&self, entry: KeyedEntry<'a>) -> &[Cow<'a, str>] {
+        &self.key_cells[entry.key_start..entry.key_start + self.key_width]
+    }
+
+    fn total_key_bytes(&self) -> usize {
+        self.key_cells.iter().map(|cell| cell.len()).sum()
+    }
+}
+
+enum KeyedMergeItem<'a> {
+    LeftOnly(KeyedRow<'a>),
+    RightOnly(KeyedRow<'a>),
+    Both(KeyedRow<'a>, KeyedRow<'a>),
+}
+
+struct KeyedMergeIter<'a, 'b> {
+    left: &'b KeyedIndex<'a>,
+    right: &'b KeyedIndex<'a>,
+    left_pos: usize,
+    right_pos: usize,
+}
+
+impl<'a> Iterator for KeyedMergeIter<'a, '_> {
+    type Item = KeyedMergeItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (
+            self.left.entries.get(self.left_pos).copied(),
+            self.right.entries.get(self.right_pos).copied(),
+        ) {
+            (Some(left_entry), Some(right_entry)) => {
+                match self
+                    .left
+                    .key_slice(left_entry)
+                    .cmp(self.right.key_slice(right_entry))
+                {
+                    Ordering::Less => {
+                        self.left_pos += 1;
+                        Some(KeyedMergeItem::LeftOnly(left_entry.row))
+                    }
+                    Ordering::Greater => {
+                        self.right_pos += 1;
+                        Some(KeyedMergeItem::RightOnly(right_entry.row))
+                    }
+                    Ordering::Equal => {
+                        self.left_pos += 1;
+                        self.right_pos += 1;
+                        Some(KeyedMergeItem::Both(left_entry.row, right_entry.row))
+                    }
+                }
+            }
+            (Some(left_entry), None) => {
+                self.left_pos += 1;
+                Some(KeyedMergeItem::LeftOnly(left_entry.row))
+            }
+            (None, Some(right_entry)) => {
+                self.right_pos += 1;
+                Some(KeyedMergeItem::RightOnly(right_entry.row))
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+fn merge_keyed_indices<'a, 'b>(
+    left: &'b KeyedIndex<'a>,
+    right: &'b KeyedIndex<'a>,
+) -> KeyedMergeIter<'a, 'b> {
+    KeyedMergeIter {
+        left,
+        right,
+        left_pos: 0,
+        right_pos: 0,
     }
 }
 
@@ -1220,7 +1559,7 @@ struct KeyedTable<'a> {
 }
 
 fn key_json(keys: &[String], key_columns: &KeyColumns, row: &[Value]) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
+    let mut object = serde_json::Map::with_capacity(keys.len());
     for (key, index) in keys.iter().zip(&key_columns.indices) {
         object.insert(
             key.clone(),
@@ -1287,35 +1626,31 @@ fn keyed_churn_stats(
     right: &KeyedTable<'_>,
 ) -> TabularChurnStats {
     let common = common_non_key_columns(left.table, right.table, keys);
-    let left_keys: BTreeSet<&RowSignature<'_>> = left.index.rows.keys().collect();
-    let right_keys: BTreeSet<&RowSignature<'_>> = right.index.rows.keys().collect();
     let mut changed_cells = 0usize;
     let mut changed_rows = 0usize;
 
-    for _ in left_keys.difference(&right_keys) {
-        changed_cells += common.len();
-        changed_rows += 1;
-    }
-    for _ in right_keys.difference(&left_keys) {
-        changed_cells += common.len();
-        changed_rows += 1;
-    }
-    for sig in left_keys.intersection(&right_keys) {
-        let left_row = left.index.rows.get(*sig).expect("known left key");
-        let right_row = right.index.rows.get(*sig).expect("known right key");
-        let row_changed_cells = common
-            .iter()
-            .filter(|column| {
-                left_row.row.get(column.left_index).unwrap_or(&Value::Null)
-                    != right_row
-                        .row
-                        .get(column.right_index)
-                        .unwrap_or(&Value::Null)
-            })
-            .count();
-        if row_changed_cells > 0 {
-            changed_cells += row_changed_cells;
-            changed_rows += 1;
+    for item in merge_keyed_indices(&left.index, &right.index) {
+        match item {
+            KeyedMergeItem::LeftOnly(_) | KeyedMergeItem::RightOnly(_) => {
+                changed_cells += common.len();
+                changed_rows += 1;
+            }
+            KeyedMergeItem::Both(left_row, right_row) => {
+                let row_changed_cells = common
+                    .iter()
+                    .filter(|column| {
+                        left_row.row.get(column.left_index).unwrap_or(&Value::Null)
+                            != right_row
+                                .row
+                                .get(column.right_index)
+                                .unwrap_or(&Value::Null)
+                    })
+                    .count();
+                if row_changed_cells > 0 {
+                    changed_cells += row_changed_cells;
+                    changed_rows += 1;
+                }
+            }
         }
     }
 
@@ -1475,12 +1810,11 @@ fn keyed_row_order_changed(left: &KeyedTable<'_>, right: &KeyedTable<'_>) -> boo
     if left_columns != right_columns {
         return false;
     }
-    left.index.rows.iter().any(|(signature, left_row)| {
-        right
-            .index
-            .rows
-            .get(signature)
-            .is_some_and(|right_row| right_row.index != left_row.index)
+    merge_keyed_indices(&left.index, &right.index).any(|item| {
+        matches!(
+            item,
+            KeyedMergeItem::Both(left_row, right_row) if right_row.index != left_row.index
+        )
     })
 }
 
@@ -1519,46 +1853,52 @@ fn write_keyed_row_edits(
     left: &KeyedTable<'_>,
     right: &KeyedTable<'_>,
 ) {
-    let left_keys: BTreeSet<&RowSignature<'_>> = left.index.rows.keys().collect();
-    let right_keys: BTreeSet<&RowSignature<'_>> = right.index.rows.keys().collect();
-
-    for sig in left_keys.difference(&right_keys) {
-        let keyed_row = left.index.rows.get(*sig).expect("known left key");
-        edits.push(row_remove_edit(json!({
-            "index": keyed_row.index,
-            "key": key_json(keys, &left.columns, keyed_row.row),
-            "values": capture_row(keyed_row.row)
-        })));
-    }
-    for sig in right_keys.difference(&left_keys) {
-        let keyed_row = right.index.rows.get(*sig).expect("known right key");
-        edits.push(row_add_edit(json!({
-            "index": keyed_row.index,
-            "key": key_json(keys, &right.columns, keyed_row.row),
-            "values": capture_row(keyed_row.row)
-        })));
-    }
-
     let common = common_non_key_columns(left.table, right.table, keys);
-    for sig in left_keys.intersection(&right_keys) {
-        let left_row = left.index.rows.get(*sig).expect("known left key");
-        let right_row = right.index.rows.get(*sig).expect("known right key");
-        for column in &common {
-            let left_value = left_row.row.get(column.left_index).unwrap_or(&Value::Null);
-            let right_value = right_row
-                .row
-                .get(column.right_index)
-                .unwrap_or(&Value::Null);
-            if left_value != right_value {
-                edits.push(cell_edit(json!({
-                    "key": key_json(keys, &left.columns, left_row.row),
-                    "column": column.name,
-                    "from": value_preview(left_value),
-                    "to": value_preview(right_value)
+    let mut added_edits = Vec::new();
+    let mut cell_edits = Vec::new();
+
+    for item in merge_keyed_indices(&left.index, &right.index) {
+        match item {
+            KeyedMergeItem::LeftOnly(keyed_row) => {
+                edits.push(row_remove_edit(json!({
+                    "index": keyed_row.index,
+                    "key": key_json(keys, &left.columns, keyed_row.row),
+                    "values": capture_row(keyed_row.row)
                 })));
+            }
+            KeyedMergeItem::RightOnly(keyed_row) => {
+                added_edits.push(row_add_edit(json!({
+                    "index": keyed_row.index,
+                    "key": key_json(keys, &right.columns, keyed_row.row),
+                    "values": capture_row(keyed_row.row)
+                })));
+            }
+            KeyedMergeItem::Both(left_row, right_row) => {
+                let mut row_key_json: Option<serde_json::Value> = None;
+                for column in &common {
+                    let left_value = left_row.row.get(column.left_index).unwrap_or(&Value::Null);
+                    let right_value = right_row
+                        .row
+                        .get(column.right_index)
+                        .unwrap_or(&Value::Null);
+                    if left_value != right_value {
+                        let key = row_key_json
+                            .get_or_insert_with(|| key_json(keys, &left.columns, left_row.row))
+                            .clone();
+                        cell_edits.push(cell_edit(json!({
+                            "key": key,
+                            "column": column.name,
+                            "from": value_preview(left_value),
+                            "to": value_preview(right_value)
+                        })));
+                    }
+                }
             }
         }
     }
+
+    edits.extend(added_edits);
+    edits.extend(cell_edits);
 }
 
 fn keyed_row_alignment_basis(
@@ -1584,16 +1924,13 @@ fn keyed_row_alignment_basis(
         .iter()
         .map(|row| key_signature_text(keys, &right.columns, row))
         .collect::<Vec<_>>();
-    let pairs = left
-        .index
-        .rows
-        .iter()
-        .filter_map(|(signature, left_row)| {
-            let right_row = right.index.rows.get(signature)?;
-            Some(json!({
+    let pairs = merge_keyed_indices(&left.index, &right.index)
+        .filter_map(|item| match item {
+            KeyedMergeItem::Both(left_row, right_row) => Some(json!({
                 "left": left_row.index,
                 "right": right_row.index,
-            }))
+            })),
+            _ => None,
         })
         .collect::<Vec<_>>();
 
@@ -2619,8 +2956,9 @@ mod tests {
     use crate::correspondence::tabular::MAX_ROW_ALIGNMENT_ROWS;
 
     use super::{
-        binary_chunk_diff, cell_edit, document_value_change_summary, keyed_row_alignment_basis,
-        keyed_tables, keyed_tree_edits, node_identity_key_fields,
+        binary_chunk_diff, cell_edit, discover_auto_key, document_value_change_summary,
+        keyed_row_alignment_basis, keyed_tables, keyed_tree_edits, node_identity_key_fields,
+        record_digest, stream_keyed_tabular_diff, write_keyed_row_edits, UNIQUE_KEY_PREFIX_PROBE,
     };
 
     fn item(logical_path: &str, handle: String, size: Option<u64>) -> ItemRef {
@@ -2837,6 +3175,195 @@ mod tests {
                 .expect("captured rows")
                 .len(),
             MAX_ROW_ALIGNMENT_ROWS
+        );
+    }
+
+    #[test]
+    fn keyed_index_tracks_nulls_and_drops_all_duplicate_occurrences() {
+        let left = TabularData::from_string_rows(
+            vec!["org".into(), "id".into(), "val".into()],
+            vec![
+                vec!["b".into(), "2".into(), "keep-b2".into()],
+                vec!["a".into(), "1".into(), "dup-1".into()],
+                vec!["a".into(), " ".into(), "null-key".into()],
+                vec!["a".into(), "1".into(), "dup-2".into()],
+                vec!["a".into(), "1".into(), "dup-3".into()],
+                vec!["a".into(), "0".into(), "keep-a0".into()],
+            ],
+        );
+        let right = TabularData::from_string_rows(
+            vec!["org".into(), "id".into(), "val".into()],
+            vec![vec!["a".into(), "0".into(), "keep-a0".into()]],
+        );
+        let keys = vec!["org".into(), "id".into()];
+        let (left_keyed, right_keyed) = keyed_tables(&keys, &left, &right).expect("keyed tables");
+
+        assert!(left_keyed.index.quality.has_null);
+        assert!(left_keyed.index.quality.has_duplicate);
+        assert!(!left_keyed.index.complete());
+        assert_eq!(left_keyed.index.len(), 2);
+        assert_eq!(left_keyed.index.entries[0].row.index, 5);
+        assert_eq!(left_keyed.index.entries[1].row.index, 0);
+        assert!(right_keyed.index.complete());
+    }
+
+    #[test]
+    fn write_keyed_row_edits_preserves_order_and_multi_cell_row_keys() {
+        let left = TabularData::from_string_rows(
+            vec!["k1".into(), "k2".into(), "a".into(), "b".into()],
+            vec![
+                vec!["z".into(), "1".into(), "old-a".into(), "old-b".into()],
+                vec!["m".into(), "1".into(), "removed".into(), "x".into()],
+                vec!["a".into(), "1".into(), "same".into(), "old".into()],
+            ],
+        );
+        let right = TabularData::from_string_rows(
+            vec!["k1".into(), "k2".into(), "a".into(), "b".into()],
+            vec![
+                vec!["a".into(), "1".into(), "same".into(), "new".into()],
+                vec!["n".into(), "1".into(), "added".into(), "y".into()],
+                vec!["z".into(), "1".into(), "new-a".into(), "new-b".into()],
+            ],
+        );
+        let keys = vec!["k1".into(), "k2".into()];
+        let (left_keyed, right_keyed) = keyed_tables(&keys, &left, &right).expect("keyed tables");
+
+        let mut edits = Vec::new();
+        write_keyed_row_edits(&mut edits, &keys, &left_keyed, &right_keyed);
+
+        let verbs: Vec<&str> = edits.iter().map(|edit| edit.verb.as_str()).collect();
+        assert_eq!(
+            verbs,
+            vec![
+                "tabular.remove_row",
+                "tabular.add_row",
+                "tabular.edit_cell",
+                "tabular.edit_cell",
+                "tabular.edit_cell",
+            ]
+        );
+        assert_eq!(edits[0].params["key"], json!({ "k1": "m", "k2": "1" }));
+        assert_eq!(edits[1].params["key"], json!({ "k1": "n", "k2": "1" }));
+        assert_eq!(edits[2].params["key"], json!({ "k1": "a", "k2": "1" }));
+        assert_eq!(edits[2].params["column"], "b");
+        assert_eq!(edits[3].params["key"], json!({ "k1": "z", "k2": "1" }));
+        assert_eq!(edits[3].params["column"], "a");
+        assert_eq!(edits[4].params["key"], json!({ "k1": "z", "k2": "1" }));
+        assert_eq!(edits[4].params["column"], "b");
+    }
+
+    #[test]
+    fn discover_auto_key_reuses_winning_index_and_rejects_late_duplicates() {
+        let rows = UNIQUE_KEY_PREFIX_PROBE + 10;
+        let make_rows = |reverse: bool| -> Vec<Vec<String>> {
+            let mut out = Vec::with_capacity(rows);
+            for raw in 0..rows {
+                let i = if reverse { rows - 1 - raw } else { raw };
+                // `late_dup` is unique across the prefix probe, then duplicates near the end.
+                let late_dup = if i == rows - 1 {
+                    "0".to_string()
+                } else {
+                    i.to_string()
+                };
+                out.push(vec![format!("id-{i:04}"), late_dup, (i % 4).to_string()]);
+            }
+            out
+        };
+        let headers = vec!["id".into(), "late_dup".into(), "bucket".into()];
+        let left = TabularData::from_string_rows(headers.clone(), make_rows(false));
+        let right = TabularData::from_string_rows(headers, make_rows(true));
+
+        let discovery = discover_auto_key(&left, &right);
+        let (candidate, left_keyed, right_keyed) =
+            discovery.selected.expect("should select unique id column");
+        assert_eq!(candidate.column, "id");
+        assert_eq!(candidate.jaccard, 1.0);
+        assert_eq!(left_keyed.index.len(), rows);
+        assert_eq!(right_keyed.index.len(), rows);
+        assert_eq!(discovery.candidates.len(), 1);
+    }
+
+    #[test]
+    fn stream_keyed_tabular_diff_handles_duplicates_and_index_targeted_examples() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let left_path = temp.path().join("left.csv");
+        let right_path = temp.path().join("right.csv");
+        // Left has:
+        // - k=1 (matched, modified), repeated once -> matched left duplicate
+        // - k=2 (matched, unchanged)
+        // - k=3 (unmatched/removed), repeated once -> unmatched left duplicate
+        std::fs::write(&left_path, "k,v\n1,old1\n2,same\n1,old1\n3,gone\n3,gone\n")
+            .expect("write left");
+        // Right has unique keys: k=0 (added at index 0), k=2 (unchanged), k=1 (modified at index 2), k=4 (added at index 3)
+        std::fs::write(&right_path, "k,v\n0,new0\n2,same\n1,new1\n4,new4\n").expect("write right");
+
+        let left = item("data.csv", left_path.to_string_lossy().into_owned(), None);
+        let right = item("data.csv", right_path.to_string_lossy().into_owned(), None);
+        let keys = vec!["k".to_string()];
+
+        let edit = stream_keyed_tabular_diff(&left, &right, &keys, &LocalDataAccess::new())
+            .expect("stream diff")
+            .expect("expected summary edit");
+
+        assert_eq!(edit.params["left_duplicate_keys"], 2);
+        assert_eq!(edit.params["right_duplicate_keys"], 0);
+        assert_eq!(edit.params["row_additions"], 2);
+        assert_eq!(edit.params["row_removals"], 2);
+        assert_eq!(edit.params["modified_rows"], 2);
+
+        let added = edit.params["examples"]["added"].as_array().expect("added");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0]["index"], 0);
+        assert_eq!(added[0]["key"], json!({ "k": "0" }));
+        assert_eq!(added[1]["index"], 3);
+        assert_eq!(added[1]["key"], json!({ "k": "4" }));
+
+        let modified = edit.params["examples"]["modified"]
+            .as_array()
+            .expect("modified");
+        assert_eq!(modified.len(), 2);
+        assert_eq!(modified[0]["right_index"], 2);
+        assert_eq!(modified[0]["after"]["values"], json!(["1", "new1"]));
+    }
+
+    #[test]
+    fn stream_keyed_tabular_diff_handles_right_duplicate_fallback_pass() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let left_path = temp.path().join("left.csv");
+        let right_path = temp.path().join("right.csv");
+        std::fs::write(&left_path, "k,v\n1,old\n").expect("write left");
+        std::fs::write(&right_path, "k,v\n2,a\n2,b\n1,new\n").expect("write right");
+
+        let left = item("data.csv", left_path.to_string_lossy().into_owned(), None);
+        let right = item("data.csv", right_path.to_string_lossy().into_owned(), None);
+        let keys = vec!["k".to_string()];
+
+        let edit = stream_keyed_tabular_diff(&left, &right, &keys, &LocalDataAccess::new())
+            .expect("stream diff")
+            .expect("expected summary edit");
+
+        assert_eq!(edit.params["right_duplicate_keys"], 1);
+        assert_eq!(edit.params["row_additions"], 1);
+        assert_eq!(edit.params["modified_rows"], 1);
+        let modified = edit.params["examples"]["modified"]
+            .as_array()
+            .expect("modified");
+        assert_eq!(modified[0]["after"]["values"], json!(["1", "new"]));
+    }
+
+    #[test]
+    fn stream_record_digest_distinguishes_field_boundaries() {
+        let mut scratch = Vec::new();
+        let a = csv::ByteRecord::from(vec!["a", "bc"]);
+        let b = csv::ByteRecord::from(vec!["ab", "c"]);
+        let c = csv::ByteRecord::from(vec!["a", "bc"]);
+        assert_ne!(
+            record_digest(&a, &mut scratch),
+            record_digest(&b, &mut scratch)
+        );
+        assert_eq!(
+            record_digest(&a, &mut scratch),
+            record_digest(&c, &mut scratch)
         );
     }
 

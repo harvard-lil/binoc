@@ -110,6 +110,13 @@ impl CompactionRule for ColumnRename {
         edits: &[Edit],
         data: &dyn DataAccess,
     ) -> BinocResult<Option<Vec<Edit>>> {
+        let has_remove = edits
+            .iter()
+            .any(|edit| edit.verb == "tabular.remove_column");
+        let has_add = edits.iter().any(|edit| edit.verb == "tabular.add_column");
+        if !has_remove || !has_add {
+            return Ok(None);
+        }
         let (Some(left), Some(right)) = (
             load_tabular(ctx, ctx.link.left, data)?,
             load_tabular(ctx, ctx.link.right, data)?,
@@ -154,7 +161,10 @@ impl CompactionRule for SortedRowAlignment {
         edits: &[Edit],
         data: &dyn DataAccess,
     ) -> BinocResult<Option<Vec<Edit>>> {
-        if !ctx.row_keys.is_empty() {
+        if !ctx.row_keys.is_empty()
+            || edits.iter().any(is_high_churn_guardrail)
+            || !edits.iter().any(sorted_row_alignment_trigger)
+        {
             return Ok(None);
         }
         let (Some(left), Some(right)) = (
